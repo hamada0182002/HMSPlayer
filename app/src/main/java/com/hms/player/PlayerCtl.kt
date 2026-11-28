@@ -7,10 +7,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.C
+import android.net.Uri
+import androidx.media3.cast.CastPlayer
+import androidx.media3.cast.SessionAvailabilityListener
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
@@ -36,7 +41,7 @@ class PlayerCtl(
     val req: PlayerRequest,
     private val scope: CoroutineScope
 ) {
-    val player: ExoPlayer = ExoPlayer.Builder(
+    val local: ExoPlayer = ExoPlayer.Builder(
         ctx,
         DefaultRenderersFactory(ctx)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
@@ -54,6 +59,29 @@ class PlayerCtl(
         .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(20_000, 60_000, 2_000, 5_000).build())
         .setHandleAudioBecomingNoisy(true)
         .build()
+
+    private val castCtx = if (vm.deviceMode != DeviceMode.TV) castContextOrNull(ctx) else null
+    private val castPlayer: CastPlayer? = castCtx?.let { runCatching { CastPlayer(it) }.getOrNull() }
+
+    /** the player that is active now: the local ExoPlayer, or the CastPlayer while casting to a screen */
+    var player: Player by mutableStateOf(local)
+        private set
+    var casting by mutableStateOf(false)
+        private set
+    var castName by mutableStateOf<String?>(null)
+        private set
+    val hasGoogleCast get() = castPlayer != null
+
+    // DLNA (Samsung / LG / any smart TV): the "player" for it is a DlnaPlayer
+    private val appCtx = ctx.applicationContext
+    private val dlna: DlnaPlayer? = if (vm.deviceMode != DeviceMode.TV) DlnaPlayer() else null
+    private var viaDlna = false
+    val dlnaDevices = mutableStateListOf<DlnaDevice>()
+    var scanning by mutableStateOf(false)
+        private set
+    private var scanJob: Job? = null
+    /** phone only: the cast button is shown when Google Cast or DLNA is available */
+    val canCast get() = castPlayer != null || dlna != null
 
     var index by mutableIntStateOf(req.index)
         private set
@@ -94,31 +122,104 @@ class PlayerCtl(
 
     init {
         // subtitles OFF by default (turn them on from the subtitles button when needed)
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+        local.trackSelectionParameters = local.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             .build()
-        player.addListener(object : Player.Listener {
+        fun attach(src: Player) = src.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
+                if (src !== player) return
                 buffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) { message = null; failed = false }
                 if (state == Player.STATE_ENDED) ended()
             }
 
             override fun onIsPlayingChanged(p: Boolean) {
+                if (src !== player) return
                 isPlaying = p
                 if (p) { everPlayed = true; stableSince = System.currentTimeMillis() }
             }
 
-            override fun onPlayerError(error: PlaybackException) = reconnect(error)
+            override fun onPlayerError(error: PlaybackException) { if (src === player) reconnect(error) }
 
             override fun onVideoSizeChanged(v: VideoSize) {
+                if (src !== player) return
                 videoSize = if (v.width > 0) "${v.width}×${v.height}" else ""
                 if (v.width > 0 && v.height > 0) videoRatio = v.width * v.pixelWidthHeightRatio / v.height
             }
         })
+        attach(local)
+        castPlayer?.let { cp ->
+            attach(cp)
+            cp.setSessionAvailabilityListener(object : SessionAvailabilityListener {
+                override fun onCastSessionAvailable() { if (!viaDlna) startCast() }
+                override fun onCastSessionUnavailable() { if (!viaDlna) endCasting() }
+            })
+        }
+        dlna?.let { d ->
+            attach(d)
+            d.onLost = { if (viaDlna) { endCasting(); flash(tr("الشاشة مابتردش — رجعت للموبايل", "The screen stopped responding — back on the phone")) } }
+        }
     }
 
-    fun start() = play(req.index, req.fromStart)
+    fun start() {
+        // a cast session is already open (e.g. the previous channel was cast): keep casting
+        castPlayer?.takeIf { it.isCastSessionAvailable }?.let { casting = true; player = it; castName = castDeviceName(castCtx) }
+        play(req.index, req.fromStart)
+    }
+
+    /** Phone -> screen: free the phone's connection first (many IPTV plans allow one device), then play on the screen. */
+    private fun startCast() {
+        val cp = castPlayer ?: return
+        if (casting) return
+        job?.cancel()
+        val resume = if (cur.live || pos < 5_000) C.TIME_UNSET else pos
+        local.stop(); local.clearMediaItems()
+        casting = true; player = cp; castName = castDeviceName(castCtx)
+        retry = 0; everPlayed = false; failed = false; message = null
+        load(cur, resume)
+        flash(tr("بدأ البث على ${castName ?: "الشاشة"}", "Casting to ${castName ?: "the screen"}"))
+    }
+
+    /** Looks for DLNA screens on the Wi-Fi (~5 s). Results appear in [dlnaDevices]. */
+    fun scanDlna() {
+        if (scanning || dlna == null) return
+        dlnaDevices.clear(); scanning = true
+        scanJob = scope.launch {
+            try {
+                Dlna.discover(appCtx) { d -> if (dlnaDevices.none { it.location == d.location }) dlnaDevices.add(d) }
+            } finally { scanning = false }
+        }
+    }
+
+    /** Phone -> DLNA screen (Samsung / LG ...). */
+    fun startDlna(dev: DlnaDevice) {
+        val dl = dlna ?: return
+        if (casting) return
+        job?.cancel()
+        val resume = if (cur.live || pos < 5_000) C.TIME_UNSET else pos
+        local.stop(); local.clearMediaItems()
+        dl.bind(dev)
+        viaDlna = true; casting = true; player = dl; castName = dev.name
+        retry = 0; everPlayed = false; failed = false; message = null
+        load(cur, resume)
+        flash(tr("بدأ البث على ${dev.name}", "Casting to ${dev.name}"))
+    }
+
+    /** Stop casting (Google Cast or DLNA) and continue on the phone. */
+    fun disconnectCast() {
+        if (viaDlna) endCasting() else castCtx?.sessionManager?.endCurrentSession(true)
+    }
+
+    /** Screen disconnected: continue on the phone from the same point. */
+    private fun endCasting() {
+        if (!casting) return
+        job?.cancel()
+        val resume = if (cur.live || pos < 5_000) C.TIME_UNSET else pos
+        if (viaDlna) { dlna?.unbind(); viaDlna = false }
+        casting = false; castName = null; player = local
+        retry = 0; everPlayed = false; failed = false; message = null
+        load(cur, resume)
+    }
 
     /** Plays item [i]. VOD resumes from the saved position unless [fromStart]. */
     fun play(i: Int, fromStart: Boolean = false) {
@@ -135,7 +236,14 @@ class PlayerCtl(
     }
 
     private fun load(it: PlayItem, startMs: Long) {
-        player.setMediaItem(MediaItem.fromUri(it.url), startMs)
+        val item = if (casting) MediaItem.Builder()
+            .setUri(if (viaDlna) dlnaUrl(it) else it.url)
+            .setMimeType(if (viaDlna) dlnaMime(it) else castMime(it))
+            .setMediaId(if (it.live) "live" else "vod")
+            .setMediaMetadata(MediaMetadata.Builder().setTitle(it.title).setArtworkUri(it.img?.let { u -> Uri.parse(u) }).build())
+            .build()
+        else MediaItem.fromUri(it.url)
+        player.setMediaItem(item, startMs)
         player.prepare()
         player.playWhenReady = true
     }
@@ -209,6 +317,7 @@ class PlayerCtl(
      * (A paused player keeps its socket open, so the server keeps counting this device.)
      */
     fun suspendStream() {
+        if (casting) { saveNow(); return }   // the screen keeps playing; the phone can lock
         job?.cancel()
         saveNow()
         player.playWhenReady = false
@@ -267,6 +376,11 @@ class PlayerCtl(
     fun release() {
         job?.cancel(); toastJob?.cancel()
         saveNow()
-        player.release()
+        scanJob?.cancel()
+        if (casting) { if (viaDlna) dlna?.unbind() else runCatching { castPlayer?.stop() } }
+        dlna?.release()
+        castPlayer?.setSessionAvailabilityListener(null)
+        castPlayer?.release()
+        local.release()
     }
 }

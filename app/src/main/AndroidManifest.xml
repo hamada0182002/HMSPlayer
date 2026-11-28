@@ -5,6 +5,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- DLNA casting: finding smart TVs on the Wi-Fi (SSDP multicast) -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- needed on Android 10+ so the app is allowed to open itself from the background at boot -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
@@ -20,6 +23,10 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.HMS"
         android:usesCleartextTraffic="true">
+
+        <meta-data
+            android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
+            android:value="com.hms.player.CastOptionsProvider" />
 
         <activity
             android:name=".MainActivity"
