@@ -283,7 +283,7 @@ class PlayerCtl(
             .setMediaId(if (it.live) "live" else "vod")
             .setMediaMetadata(
                 MediaMetadata.Builder().setTitle(it.title).setArtworkUri(it.img?.let { u -> Uri.parse(u) })
-                    .apply { if (!it.live && dur > 0) setDurationMs(dur) }.build()
+                    .apply { if (!it.live && dur > 0) setExtras(android.os.Bundle().apply { putLong("durMs", dur) }) }.build()
             )
             .build()
         else MediaItem.fromUri(it.url)

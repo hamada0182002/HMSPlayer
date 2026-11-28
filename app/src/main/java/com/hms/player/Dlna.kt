@@ -353,7 +353,7 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
                     info = " [" + url.substringBefore("://") + ", ." + url.substringBefore('?').substringAfterLast('.', "?") +
                         (if (url != url0) ", redirected" else "") + "]"
                     Dlna.setUri(d, url, mi.mediaMetadata.title?.toString() ?: "HMS Player", mime, mi.mediaId == "live",
-                        total, mi.mediaMetadata.durationMs ?: -1L)
+                        total, mi.mediaMetadata.extras?.getLong("durMs", -1L) ?: -1L)
                     Dlna.play(d)
                 }
                 loading = false
