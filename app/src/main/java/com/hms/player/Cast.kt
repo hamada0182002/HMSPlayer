@@ -52,21 +52,5 @@ fun castMime(p: PlayItem): String {
     }
 }
 
-/**
- * The real [MediaRouteButton] (Google Cast device picker) kept invisible; our own cast dialog clicks it
- * when the user picks "Chromecast / Android TV".
- */
-@Composable
-fun HiddenRouteButton(onReady: (MediaRouteButton) -> Unit) {
-    val ctx = LocalContext.current
-    AndroidView(
-        modifier = Modifier.size(1.dp).graphicsLayer { alpha = 0f },
-        factory = { c ->
-            MediaRouteButton(ContextThemeWrapper(c, androidx.appcompat.R.style.Theme_AppCompat)).also {
-                it.setAlwaysVisible(true)
-                runCatching { CastButtonFactory.setUpMediaRouteButton(ctx, it) }
-                onReady(it)
-            }
-        }
-    )
-}
+/** A Google Cast device found on the Wi-Fi (shown in our own list by name only). */
+data class CastRoute(val id: String, val name: String)

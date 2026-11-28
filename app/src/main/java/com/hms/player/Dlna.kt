@@ -168,9 +168,17 @@ object Dlna {
     fun play(d: DlnaDevice) { soap(d, "Play", "<Speed>1</Speed>") }
     fun pause(d: DlnaDevice) { soap(d, "Pause") }
     fun stop(d: DlnaDevice) { soap(d, "Stop") }
+    /** Tries the seek formats TVs use (REL_TIME short / padded, then ABS_TIME); on failure reports what the TV supports. */
     fun seek(d: DlnaDevice, ms: Long) {
         val s = ms / 1000
-        soap(d, "Seek", "<Unit>REL_TIME</Unit><Target>%d:%02d:%02d</Target>".format(s / 3600, s % 3600 / 60, s % 60))
+        val short = "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+        val padded = "%02d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+        var last: Exception? = null
+        for ((unit, t) in listOf("REL_TIME" to short, "REL_TIME" to padded, "ABS_TIME" to padded)) {
+            try { soap(d, "Seek", "<Unit>$unit</Unit><Target>$t</Target>"); return } catch (e: Exception) { last = e }
+        }
+        val acts = runCatching { tag(soap(d, "GetCurrentTransportActions"), "Actions") }.getOrNull()
+        throw IOException((last?.message ?: "Seek failed") + (acts?.let { " [TV actions: $it]" } ?: ""))
     }
 
     private fun parseTime(t: String?): Long {
@@ -211,6 +219,14 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
 
     /** called when the TV stops answering (switched off / left the Wi-Fi) */
     var onLost: (() -> Unit)? = null
+    /** called when the TV refuses a pause / play / seek command (message shown to the user) */
+    var onCommandError: ((String) -> Unit)? = null
+
+    private fun cmd(label: String, onFail: (() -> Unit)? = null, block: () -> Unit) = scope.launch(Dispatchers.IO) {
+        try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            withContext(Dispatchers.Main) { onFail?.invoke(); onCommandError?.invoke("$label: ${e.message}") }
+        }
+    }
 
     fun bind(d: DlnaDevice) { dev = d }
 
@@ -259,14 +275,16 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         pwr = playWhenReady; lastCmd = System.currentTimeMillis()
         val d = dev
-        if (d != null && !loading) scope.launch(Dispatchers.IO) { runCatching { if (playWhenReady) Dlna.play(d) else Dlna.pause(d) } }
+        if (d != null && !loading) cmd(if (playWhenReady) "Play" else "Pause") { if (playWhenReady) Dlna.play(d) else Dlna.pause(d) }
         return Futures.immediateVoidFuture()
     }
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+        val before = pos
         pos = positionMs; lastCmd = System.currentTimeMillis()
         val d = dev
-        if (d != null && !loading) scope.launch(Dispatchers.IO) { runCatching { Dlna.seek(d, positionMs) } }
+        // if the TV refuses, show where it really is instead of the position we wished for
+        if (d != null && !loading) cmd("Seek", { pos = before; invalidateState() }) { Dlna.seek(d, positionMs) }
         return Futures.immediateVoidFuture()
     }
 
@@ -338,11 +356,19 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
                 "STOPPED", "NO_MEDIA_PRESENT" ->
                     st = if (seenPlaying || System.currentTimeMillis() - loadedAt > 20_000) Player.STATE_ENDED else Player.STATE_BUFFERING
             }
-            if (s.posMs >= 0 && !mine) pos = s.posMs
+            if (s.posMs >= 0) { if (!mine) pos = s.posMs }
+            else if (s.state == "PLAYING") pos += 1_000   // TV doesn't report its position: count the time ourselves
             if (s.durMs > 0) dur = s.durMs
             if (pendingSeek > 0 && st == Player.STATE_READY) {
                 val t = pendingSeek; pendingSeek = -1
-                runCatching { withContext(Dispatchers.IO) { Dlna.seek(d, t) } }
+                try {
+                    withContext(Dispatchers.IO) { Dlna.seek(d, t) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    pos = 0   // the TV started from the beginning
+                    onCommandError?.invoke("Resume: ${e.message}")
+                }
             }
             invalidateState()
             if (st == Player.STATE_ENDED) return

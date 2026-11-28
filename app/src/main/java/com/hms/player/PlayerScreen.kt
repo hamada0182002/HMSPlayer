@@ -52,7 +52,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
-import androidx.mediarouter.app.MediaRouteButton
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Pause
@@ -135,7 +134,6 @@ fun PlayerScreen(vm: AppVM, req: PlayerRequest) {
     var topFocused by remember { mutableStateOf(false) }
     val topFr = remember { FocusRequester() }
     val appear = remember { Animatable(0f) }
-    var routeBtn by remember { mutableStateOf<MediaRouteButton?>(null) }
 
     // ---------- picture-in-picture (phone only) ----------
     val act = remember { ctx.findActivity() }
@@ -434,11 +432,10 @@ fun PlayerScreen(vm: AppVM, req: PlayerRequest) {
             }
         }
 
-        if (ctl.hasGoogleCast) HiddenRouteButton { routeBtn = it }
         when (dialog) {
             "audio" -> TrackDialog(ctl.player, C.TRACK_TYPE_AUDIO, tr("الصوت", "Audio"), false) { dialog = null }
             "text" -> TrackDialog(ctl.player, C.TRACK_TYPE_TEXT, tr("الترجمة", "Subtitles"), true) { dialog = null }
-            "cast" -> CastDialog(ctl, { routeBtn?.performClick() }) { dialog = null }
+            "cast" -> CastDialog(ctl) { dialog = null }
             "speed" -> SpeedDialog(ctl.speed, { ctl.changeSpeed(it); dialog = null }) { dialog = null }
         }
     }
@@ -490,8 +487,15 @@ private fun TrackDialog(player: Player, type: Int, title: String, allowOff: Bool
 }
 
 @Composable
-private fun CastDialog(ctl: PlayerCtl, openGoogleCast: () -> Unit, onDismiss: () -> Unit) {
-    LaunchedEffect(Unit) { if (!ctl.casting) ctl.scanDlna() }
+private fun CastDialog(ctl: PlayerCtl, onDismiss: () -> Unit) {
+    DisposableEffect(Unit) {
+        if (!ctl.casting) { ctl.scanDlna(); ctl.scanCast() }
+        onDispose { ctl.stopScanCast() }
+    }
+    // device names only; when the same screen answers on both DLNA and Cast, the DLNA entry is kept
+    val dl = ctl.dlnaDevices.toList()
+    val dlNames = dl.map { it.name.trim().lowercase() }.toSet()
+    val cr = ctl.castRoutes.toList().filter { it.name.trim().lowercase() !in dlNames }
     DialogShell(tr("بث على الشاشة", "Cast to screen"), onDismiss, 0.5f) {
         LazyColumn(Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (ctl.casting) {
@@ -501,17 +505,13 @@ private fun CastDialog(ctl: PlayerCtl, openGoogleCast: () -> Unit, onDismiss: ()
                     }
                 }
             } else {
-                if (ctl.hasGoogleCast) item {
-                    OptionRow("Chromecast / Android TV / Google TV", false) { onDismiss(); openGoogleCast() }
-                }
-                items(ctl.dlnaDevices.toList()) { d ->
-                    OptionRow(d.name + "   (Samsung / LG / DLNA)", false) { ctl.startDlna(d); onDismiss() }
-                }
+                items(cr) { r -> OptionRow(r.name, false) { ctl.pickCastRoute(r.id); onDismiss() } }
+                items(dl) { d -> OptionRow(d.name, false) { ctl.startDlna(d); onDismiss() } }
                 item {
                     Text(
                         when {
                             ctl.scanning -> tr("بدوّر على الشاشات...", "Searching for screens...")
-                            ctl.dlnaDevices.isEmpty() -> tr(
+                            cr.isEmpty() && dl.isEmpty() -> tr(
                                 "مفيش شاشات ظهرت. اتأكد إن الشاشة مفتوحة وعلى نفس الواي فاي بتاع الموبايل.",
                                 "No screens found. Make sure the screen is on and on the same Wi-Fi as the phone."
                             )
@@ -520,7 +520,7 @@ private fun CastDialog(ctl: PlayerCtl, openGoogleCast: () -> Unit, onDismiss: ()
                         color = TextMuted, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
                     )
                 }
-                if (!ctl.scanning) item { OptionRow(tr("إعادة البحث", "Search again"), false) { ctl.scanDlna() } }
+                if (!ctl.scanning) item { OptionRow(tr("إعادة البحث", "Search again"), false) { ctl.scanDlna(); ctl.scanCast() } }
             }
         }
     }

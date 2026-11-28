@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.C
+import androidx.mediarouter.media.MediaRouter
 import android.net.Uri
 import androidx.media3.cast.CastPlayer
 import androidx.media3.cast.SessionAvailabilityListener
@@ -74,6 +75,40 @@ class PlayerCtl(
     var castName by mutableStateOf<String?>(null)
         private set
     val hasGoogleCast get() = castPlayer != null
+
+    // Google Cast devices, listed by name in our own dialog (picked through MediaRouter)
+    val castRoutes = mutableStateListOf<CastRoute>()
+    private val router: MediaRouter? = castCtx?.let { runCatching { MediaRouter.getInstance(ctx.applicationContext) }.getOrNull() }
+    private val routeCb = object : MediaRouter.Callback() {
+        override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) = refreshRoutes()
+        override fun onRouteRemoved(router: MediaRouter, route: MediaRouter.RouteInfo) = refreshRoutes()
+        override fun onRouteChanged(router: MediaRouter, route: MediaRouter.RouteInfo) = refreshRoutes()
+    }
+    private var routeScan = false
+
+    private fun refreshRoutes() {
+        val rt = router ?: return
+        val sel = castCtx?.mergedSelector ?: return
+        val list = rt.routes.filter { it.matchesSelector(sel) }.map { CastRoute(it.id, it.name) }
+        castRoutes.clear(); castRoutes.addAll(list)
+    }
+
+    fun scanCast() {
+        val rt = router ?: return
+        val sel = castCtx?.mergedSelector ?: return
+        if (!routeScan) { routeScan = true; rt.addCallback(sel, routeCb, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY) }
+        refreshRoutes()
+    }
+
+    fun stopScanCast() {
+        if (routeScan) { routeScan = false; runCatching { router?.removeCallback(routeCb) } }
+    }
+
+    /** Connects to the picked Cast device; the Cast framework then opens a session and [startCast] runs. */
+    fun pickCastRoute(id: String) {
+        val rt = router ?: return
+        rt.routes.firstOrNull { it.id == id }?.let { rt.selectRoute(it) }
+    }
 
     // DLNA (Samsung / LG / any smart TV): the "player" for it is a DlnaPlayer
     private val appCtx = ctx.applicationContext
@@ -160,6 +195,7 @@ class PlayerCtl(
         }
         dlna?.let { d ->
             attach(d)
+            d.onCommandError = { m -> flash(tr("الشاشة ماقبلتش الأمر ($m)", "The screen didn't accept the command ($m)"), 8_000) }
             d.onLost = { if (viaDlna) { endCasting(); flash(tr("الشاشة مابتردش — رجعت للموبايل", "The screen stopped responding — back on the phone")) } }
         }
     }
@@ -388,6 +424,7 @@ class PlayerCtl(
         job?.cancel(); toastJob?.cancel()
         saveNow()
         scanJob?.cancel()
+        stopScanCast()
         if (casting) { if (viaDlna) dlna?.unbind() else runCatching { castPlayer?.stop() } }
         dlna?.release()
         castPlayer?.setSessionAvailabilityListener(null)
