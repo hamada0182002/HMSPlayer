@@ -138,11 +138,19 @@ object Dlna {
     /**
      * IPTV servers often answer with a redirect (302) to another host. Samsung TVs don't follow redirects
      * (they answer "716 Resource not found"), so the phone follows them and hands the TV the final URL.
+     * Also returns the file size in bytes (or -1), used as a last-resort seek mode.
      */
-    fun resolve(url: String): String = try {
+    fun resolve(url: String): Pair<String, Long> = try {
         val req = Request.Builder().url(url).header("User-Agent", IPTV_UA).header("Range", "bytes=0-0").build()
-        http.newCall(req).execute().use { r -> if (r.isSuccessful) r.request.url.toString() else url }
-    } catch (_: Exception) { url }
+        http.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) Pair(url, -1L)
+            else {
+                val total = r.header("Content-Range")?.substringAfter('/')?.trim()?.toLongOrNull()
+                    ?: if (r.code == 200) r.header("Content-Length")?.toLongOrNull() else null
+                Pair(r.request.url.toString(), total ?: -1L)
+            }
+        }
+    } catch (_: Exception) { Pair(url, -1L) }
 
     private fun didl(url: String, title: String, mime: String, live: Boolean): String {
         val op = if (live) "00" else "01"
@@ -168,14 +176,32 @@ object Dlna {
     fun play(d: DlnaDevice) { soap(d, "Play", "<Speed>1</Speed>") }
     fun pause(d: DlnaDevice) { soap(d, "Pause") }
     fun stop(d: DlnaDevice) { soap(d, "Stop") }
-    /** Tries the seek formats TVs use (REL_TIME short / padded, then ABS_TIME); on failure reports what the TV supports. */
-    fun seek(d: DlnaDevice, ms: Long) {
+    private val seekCache = HashMap<String, Int>()   // controlUrl -> index of the seek format that worked
+
+    /**
+     * Samsung answers "402 Invalid Args" to some seek formats, so try them one by one (REL_TIME / ABS_TIME with and
+     * without milliseconds, then a byte offset) and remember the one that works for this TV.
+     */
+    fun seek(d: DlnaDevice, ms: Long, totalBytes: Long = -1, durMs: Long = -1) {
         val s = ms / 1000
-        val short = "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
-        val padded = "%02d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+        val h1 = "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+        val h2 = "%02d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+        val variants = listOf(
+            "REL_TIME" to h1, "REL_TIME" to h2, "REL_TIME" to "$h2.000", "REL_TIME" to "$h1.000",
+            "ABS_TIME" to h2, "ABS_TIME" to "$h2.000",
+            "X_DLNA_REL_BYTE" to (if (totalBytes > 0 && durMs > 0) (totalBytes * ms / durMs).toString() else "")
+        )
+        val first = seekCache[d.controlUrl]
+        val order = (if (first != null) listOf(first) else emptyList()) + variants.indices.filter { it != first }
         var last: Exception? = null
-        for ((unit, t) in listOf("REL_TIME" to short, "REL_TIME" to padded, "ABS_TIME" to padded)) {
-            try { soap(d, "Seek", "<Unit>$unit</Unit><Target>$t</Target>"); return } catch (e: Exception) { last = e }
+        for (i in order) {
+            val (unit, t) = variants[i]
+            if (t.isEmpty()) continue
+            try {
+                soap(d, "Seek", "<Unit>$unit</Unit><Target>$t</Target>")
+                seekCache[d.controlUrl] = i
+                return
+            } catch (e: Exception) { last = e }
         }
         val acts = runCatching { tag(soap(d, "GetCurrentTransportActions"), "Actions") }.getOrNull()
         throw IOException((last?.message ?: "Seek failed") + (acts?.let { " [TV actions: $it]" } ?: ""))
@@ -216,6 +242,7 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
     private var lastCmd = 0L
     private var pendingSeek = -1L
     private var fails = 0
+    private var totalBytes = -1L
 
     /** called when the TV stops answering (switched off / left the Wi-Fi) */
     var onLost: (() -> Unit)? = null
@@ -284,7 +311,7 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
         pos = positionMs; lastCmd = System.currentTimeMillis()
         val d = dev
         // if the TV refuses, show where it really is instead of the position we wished for
-        if (d != null && !loading) cmd("Seek", { pos = before; invalidateState() }) { Dlna.seek(d, positionMs) }
+        if (d != null && !loading) cmd("Seek", { pos = before; invalidateState() }) { Dlna.seek(d, positionMs, totalBytes, if (dur > 0) dur else -1) }
         return Futures.immediateVoidFuture()
     }
 
@@ -313,7 +340,8 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
                 withContext(Dispatchers.IO) {
                     runCatching { Dlna.stop(d) }
                     delay(300)
-                    val url = Dlna.resolve(url0)
+                    val (url, total) = Dlna.resolve(url0)
+                    totalBytes = total
                     info = " [" + url.substringBefore("://") + ", ." + url.substringBefore('?').substringAfterLast('.', "?") +
                         (if (url != url0) ", redirected" else "") + "]"
                     Dlna.setUri(d, url, mi.mediaMetadata.title?.toString() ?: "HMS Player", mime, mi.mediaId == "live")
@@ -362,7 +390,7 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
             if (pendingSeek > 0 && st == Player.STATE_READY) {
                 val t = pendingSeek; pendingSeek = -1
                 try {
-                    withContext(Dispatchers.IO) { Dlna.seek(d, t) }
+                    withContext(Dispatchers.IO) { Dlna.seek(d, t, totalBytes, if (dur > 0) dur else -1) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
