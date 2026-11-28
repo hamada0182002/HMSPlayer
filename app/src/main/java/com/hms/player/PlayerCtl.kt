@@ -281,7 +281,10 @@ class PlayerCtl(
             .setUri(if (viaDlna) dlnaUrl(it) else it.url)
             .setMimeType(if (viaDlna) dlnaMime(it) else castMime(it))
             .setMediaId(if (it.live) "live" else "vod")
-            .setMediaMetadata(MediaMetadata.Builder().setTitle(it.title).setArtworkUri(it.img?.let { u -> Uri.parse(u) }).build())
+            .setMediaMetadata(
+                MediaMetadata.Builder().setTitle(it.title).setArtworkUri(it.img?.let { u -> Uri.parse(u) })
+                    .apply { if (!it.live && dur > 0) setDurationMs(dur) }.build()
+            )
             .build()
         else MediaItem.fromUri(it.url)
         player.setMediaItem(item, startMs)

@@ -152,22 +152,28 @@ object Dlna {
         }
     } catch (_: Exception) { Pair(url, -1L) }
 
-    private fun didl(url: String, title: String, mime: String, live: Boolean): String {
+    private fun hmsMs(ms: Long): String {
+        val s = ms / 1000
+        return "%d:%02d:%02d.%03d".format(s / 3600, s % 3600 / 60, s % 60, ms % 1000)
+    }
+
+    private fun didl(url: String, title: String, mime: String, live: Boolean, size: Long = -1, durMs: Long = -1): String {
         val op = if (live) "00" else "01"
+        val attrs = (if (!live && size > 0) " size=\"$size\"" else "") + (if (!live && durMs > 0) " duration=\"${hmsMs(durMs)}\"" else "")
         return "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" " +
             "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\">" +
             "<dc:title>${esc(title)}</dc:title><upnp:class>object.item.videoItem</upnp:class>" +
-            "<res protocolInfo=\"http-get:*:$mime:DLNA.ORG_OP=$op;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\">${esc(url)}</res>" +
+            "<res$attrs protocolInfo=\"http-get:*:$mime:DLNA.ORG_OP=$op;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\">${esc(url)}</res>" +
             "</item></DIDL-Lite>"
     }
 
     /** Some TVs (Samsung especially) reject strict metadata, so on failure retry with generic / no metadata. */
-    fun setUri(d: DlnaDevice, url: String, title: String, mime: String, live: Boolean) {
+    fun setUri(d: DlnaDevice, url: String, title: String, mime: String, live: Boolean, size: Long = -1, durMs: Long = -1) {
         fun send(meta: String) = soap(d, "SetAVTransportURI", "<CurrentURI>${esc(url)}</CurrentURI><CurrentURIMetaData>${esc(meta)}</CurrentURIMetaData>")
         try {
-            send(didl(url, title, mime, live))
+            send(didl(url, title, mime, live, size, durMs))
         } catch (first: IOException) {
-            try { send(didl(url, title, "video/mp4", live)) }
+            try { send(didl(url, title, "video/mp4", live, size, durMs)) }
             catch (_: IOException) {
                 try { send("") } catch (_: IOException) { throw first }
             }
@@ -193,7 +199,7 @@ object Dlna {
         )
         val first = seekCache[d.controlUrl]
         val order = (if (first != null) listOf(first) else emptyList()) + variants.indices.filter { it != first }
-        var last: Exception? = null
+        val tried = ArrayList<String>()
         for (i in order) {
             val (unit, t) = variants[i]
             if (t.isEmpty()) continue
@@ -201,10 +207,12 @@ object Dlna {
                 soap(d, "Seek", "<Unit>$unit</Unit><Target>$t</Target>")
                 seekCache[d.controlUrl] = i
                 return
-            } catch (e: Exception) { last = e }
+            } catch (e: Exception) {
+                val code = Regex("UPnP (\\d+)").find(e.message.orEmpty())?.groupValues?.get(1) ?: "?"
+                tried += unit.substringAfter("X_DLNA_REL_").substringBefore('_') + " " + code
+            }
         }
-        val acts = runCatching { tag(soap(d, "GetCurrentTransportActions"), "Actions") }.getOrNull()
-        throw IOException((last?.message ?: "Seek failed") + (acts?.let { " [TV actions: $it]" } ?: ""))
+        throw IOException("Seek: " + tried.joinToString(", "))
     }
 
     private fun parseTime(t: String?): Long {
@@ -344,7 +352,8 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
                     totalBytes = total
                     info = " [" + url.substringBefore("://") + ", ." + url.substringBefore('?').substringAfterLast('.', "?") +
                         (if (url != url0) ", redirected" else "") + "]"
-                    Dlna.setUri(d, url, mi.mediaMetadata.title?.toString() ?: "HMS Player", mime, mi.mediaId == "live")
+                    Dlna.setUri(d, url, mi.mediaMetadata.title?.toString() ?: "HMS Player", mime, mi.mediaId == "live",
+                        total, mi.mediaMetadata.durationMs ?: -1L)
                     Dlna.play(d)
                 }
                 loading = false
