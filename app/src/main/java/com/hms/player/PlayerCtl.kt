@@ -35,6 +35,9 @@ import kotlinx.coroutines.launch
  * All player logic: ExoPlayer, auto-reconnect (live + movies), resume position,
  * next/previous (channels / episodes), progress saving.
  */
+/** after the phone closes its stream, wait this long so the IPTV server frees the connection slot for the screen */
+private const val CAST_HANDOVER_MS = 3_000L
+
 class PlayerCtl(
     ctx: Context,
     private val vm: AppVM,
@@ -176,8 +179,9 @@ class PlayerCtl(
         local.stop(); local.clearMediaItems()
         casting = true; player = cp; castName = castDeviceName(castCtx)
         retry = 0; everPlayed = false; failed = false; message = null
-        load(cur, resume)
-        flash(tr("بدأ البث على ${castName ?: "الشاشة"}", "Casting to ${castName ?: "the screen"}"))
+        val it = cur
+        job = scope.launch { delay(CAST_HANDOVER_MS); load(it, resume) }
+        flash(tr("بتصل بـ ${castName ?: "الشاشة"}...", "Connecting to ${castName ?: "the screen"}..."), CAST_HANDOVER_MS + 500)
     }
 
     /** Looks for DLNA screens on the Wi-Fi (~5 s). Results appear in [dlnaDevices]. */
@@ -201,8 +205,9 @@ class PlayerCtl(
         dl.bind(dev)
         viaDlna = true; casting = true; player = dl; castName = dev.name
         retry = 0; everPlayed = false; failed = false; message = null
-        load(cur, resume)
-        flash(tr("بدأ البث على ${dev.name}", "Casting to ${dev.name}"))
+        val it = cur
+        job = scope.launch { delay(CAST_HANDOVER_MS); load(it, resume) }
+        flash(tr("بتصل بـ ${dev.name}...", "Connecting to ${dev.name}..."), CAST_HANDOVER_MS + 500)
     }
 
     /** Stop casting (Google Cast or DLNA) and continue on the phone. */
@@ -257,6 +262,12 @@ class PlayerCtl(
         if (job?.isActive == true) return
         val it = cur
         retry++
+        if (casting && retry > 2) {
+            val why = e?.message?.takeIf { m -> m.isNotBlank() } ?: e?.errorCodeName ?: "?"
+            endCasting()
+            flash(tr("الشاشة ماقبلتش البث ($why) — كملت على الموبايل", "The screen refused the stream ($why) — continuing on the phone"), 8_000)
+            return
+        }
         val limit = if (!everPlayed && !it.live) 2 else 8
         if (retry > limit) {
             failed = true
@@ -362,10 +373,10 @@ class PlayerCtl(
         })
     }
 
-    fun flash(t: String) {
+    fun flash(t: String, ms: Long = 1_100) {
         toast = t
         toastJob?.cancel()
-        toastJob = scope.launch { delay(1_100); toast = null }
+        toastJob = scope.launch { delay(ms); toast = null }
     }
 
     fun close() {

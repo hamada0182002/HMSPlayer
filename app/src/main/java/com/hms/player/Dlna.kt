@@ -127,7 +127,10 @@ object Dlna {
             .post(body.toRequestBody("text/xml; charset=utf-8".toMediaType())).build()
         return http.newCall(req).execute().use { r ->
             val t = r.body?.string().orEmpty()
-            if (!r.isSuccessful) throw IOException("$action failed (${r.code})")
+            if (!r.isSuccessful) {
+                val code = tag(t, "errorCode"); val desc = tag(t, "errorDescription")
+                throw IOException("$action ${r.code}" + (code?.let { " - UPnP $it ${desc.orEmpty()}" } ?: ""))
+            }
             t
         }
     }
@@ -141,8 +144,17 @@ object Dlna {
             "</item></DIDL-Lite>"
     }
 
+    /** Some TVs (Samsung especially) reject strict metadata, so on failure retry with generic / no metadata. */
     fun setUri(d: DlnaDevice, url: String, title: String, mime: String, live: Boolean) {
-        soap(d, "SetAVTransportURI", "<CurrentURI>${esc(url)}</CurrentURI><CurrentURIMetaData>${esc(didl(url, title, mime, live))}</CurrentURIMetaData>")
+        fun send(meta: String) = soap(d, "SetAVTransportURI", "<CurrentURI>${esc(url)}</CurrentURI><CurrentURIMetaData>${esc(meta)}</CurrentURIMetaData>")
+        try {
+            send(didl(url, title, mime, live))
+        } catch (first: IOException) {
+            try { send(didl(url, title, "video/mp4", live)) }
+            catch (_: IOException) {
+                try { send("") } catch (_: IOException) { throw first }
+            }
+        }
     }
     fun play(d: DlnaDevice) { soap(d, "Play", "<Speed>1</Speed>") }
     fun pause(d: DlnaDevice) { soap(d, "Pause") }
