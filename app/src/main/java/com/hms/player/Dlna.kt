@@ -135,6 +135,15 @@ object Dlna {
         }
     }
 
+    /**
+     * IPTV servers often answer with a redirect (302) to another host. Samsung TVs don't follow redirects
+     * (they answer "716 Resource not found"), so the phone follows them and hands the TV the final URL.
+     */
+    fun resolve(url: String): String = try {
+        val req = Request.Builder().url(url).header("User-Agent", IPTV_UA).header("Range", "bytes=0-0").build()
+        http.newCall(req).execute().use { r -> if (r.isSuccessful) r.request.url.toString() else url }
+    } catch (_: Exception) { url }
+
     private fun didl(url: String, title: String, mime: String, live: Boolean): String {
         val op = if (live) "00" else "01"
         return "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" " +
@@ -279,12 +288,16 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
         poll?.cancel()
         poll = scope.launch {
             loading = true
+            var info = ""
             try {
-                val url = mi.localConfiguration?.uri?.toString() ?: throw IOException("no url")
+                val url0 = mi.localConfiguration?.uri?.toString() ?: throw IOException("no url")
                 val mime = mi.localConfiguration?.mimeType ?: "video/mp4"
                 withContext(Dispatchers.IO) {
                     runCatching { Dlna.stop(d) }
                     delay(300)
+                    val url = Dlna.resolve(url0)
+                    info = " [" + url.substringBefore("://") + ", ." + url.substringBefore('?').substringAfterLast('.', "?") +
+                        (if (url != url0) ", redirected" else "") + "]"
                     Dlna.setUri(d, url, mi.mediaMetadata.title?.toString() ?: "HMS Player", mime, mi.mediaId == "live")
                     Dlna.play(d)
                 }
@@ -294,7 +307,7 @@ class DlnaPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
                 throw e
             } catch (e: Exception) {
                 loading = false
-                err = PlaybackException(e.message, e, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+                err = PlaybackException(e.message + info, e, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
                 st = Player.STATE_IDLE
                 invalidateState()
                 err = null
